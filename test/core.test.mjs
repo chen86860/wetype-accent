@@ -12,6 +12,7 @@ import {
   parseHex,
   patchData,
   patchRecords,
+  permissionResetCommands,
   supportsVersion,
 } from "../bin/wetype-accent.mjs";
 
@@ -57,6 +58,34 @@ test("只替换预期数量的序列化颜色", () => {
   assert.equal(patched.length, fixture.length);
   assert.notDeepEqual(patched, fixture);
   assert.throws(() => patchData(Buffer.alloc(0), palette), /数量异常/);
+});
+
+test("以登录用户身份重置辅助功能和麦克风授权", () => {
+  const elevated = permissionResetCommands(501, true);
+  assert.deepEqual(
+    elevated.map(({ service }) => service),
+    ["Accessibility", "Microphone"],
+  );
+  assert.deepEqual(elevated[1], {
+    service: "Microphone",
+    executable: "/bin/launchctl",
+    args: [
+      "asuser",
+      "501",
+      "/usr/bin/sudo",
+      "-u",
+      "#501",
+      "/usr/bin/tccutil",
+      "reset",
+      "Microphone",
+      "com.tencent.inputmethod.wetype",
+    ],
+  });
+  assert.deepEqual(permissionResetCommands(501, false)[0], {
+    service: "Accessibility",
+    executable: "/usr/bin/tccutil",
+    args: ["reset", "Accessibility", "com.tencent.inputmethod.wetype"],
+  });
 });
 
 test("可选真实 Assets.car 通过 Apple 校验", { skip: !process.env.WETYPE_ORIGINAL_ASSETS_FIXTURE }, () => {
