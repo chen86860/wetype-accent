@@ -229,6 +229,15 @@ codesign --force --deep --sign - \
 
 `--deep` 用于避免主应用与内嵌框架签名身份不一致；Bundle Identifier 和原有权限声明会被保留。腾讯签名的原版应用仍完整保存在备份目录中，可以随时通过 `restore` 恢复。
 
+重新签名会改变应用的签名身份。macOS 授予的辅助功能和麦克风权限绑定在签名身份上，签名一变就会失效；在系统设置里重新打开开关不会更新绑定的签名，语音输入因此会不可用。所以 `apply` 和 `restore` 完成后，工具会自动执行：
+
+```sh
+tccutil reset Accessibility com.tencent.inputmethod.wetype
+tccutil reset Microphone com.tencent.inputmethod.wetype
+```
+
+下次使用语音输入时，按系统提示重新允许辅助功能和麦克风即可。每次更换颜色都会重新签名，因此每次都需要重新授权。
+
 本工具不会修改微信输入法设置窗口中的 Flutter 绿色渐变。
 
 ## 备份与更新

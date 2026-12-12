@@ -16,6 +16,9 @@ const SUPPORT_PATH = "/Library/Application Support/WeTypeAccent";
 const STATE_PATH = path.join(SUPPORT_PATH, "state.json");
 const KNOWN_220_ASSETS_SHA256 =
   "b4d474f0b9133fc314d1a12bee4cff2ce2e4a9563dcc6b2f4856b7ca26816a3b";
+const BUNDLE_IDENTIFIER = "com.tencent.inputmethod.wetype";
+// 签名身份变化后，绑定在旧签名上的授权会失效，且在系统设置里重新打开开关也无法恢复。
+const PERMISSION_SERVICES = ["Accessibility", "Microphone"];
 
 class AccentError extends Error {}
 
@@ -288,6 +291,39 @@ function restartWeType(appPath) {
   throw new AccentError("补丁写入后微信输入法没有成功重新启动，已尝试恢复原版。");
 }
 
+export function permissionResetCommands(userID, isRoot) {
+  return PERMISSION_SERVICES.map((service) => {
+    const reset = ["/usr/bin/tccutil", "reset", service, BUNDLE_IDENTIFIER];
+    if (isRoot && userID !== 0) {
+      return {
+        service,
+        executable: "/bin/launchctl",
+        args: ["asuser", String(userID), "/usr/bin/sudo", "-u", `#${userID}`, ...reset],
+      };
+    }
+    return { service, executable: reset[0], args: reset.slice(1) };
+  });
+}
+
+function resetPermissions() {
+  const commands = permissionResetCommands(targetUserID(), process.geteuid?.() === 0);
+  const failed = commands
+    .filter(({ executable, args }) => run(executable, args, { allowFailure: true }).status !== 0)
+    .map(({ service }) => service);
+  if (failed.length === 0) {
+    console.log(
+      "签名已变化，已重置微信输入法的辅助功能和麦克风授权。\n" +
+        "下次使用语音输入时，请按系统提示重新允许辅助功能和麦克风。",
+    );
+    return;
+  }
+  console.log(
+    `签名已变化，但自动重置授权失败（${failed.join("、")}）。如语音输入不可用，请手动运行：\n` +
+      failed.map((service) => `  tccutil reset ${service} ${BUNDLE_IDENTIFIER}`).join("\n") +
+      "\n然后按系统提示重新允许辅助功能和麦克风。",
+  );
+}
+
 function backupPath(metadata, sourceHash) {
   return path.join(
     SUPPORT_PATH,
@@ -528,6 +564,7 @@ function applyPatch(args, palette) {
     throw error;
   }
   console.log("补丁已应用，微信输入法已重新启动。");
+  resetPermissions();
 }
 
 function restore(args) {
@@ -539,6 +576,7 @@ function restore(args) {
   if (!state) throw new AccentError("找不到与当前微信输入法版本匹配的补丁状态或备份。");
   restoreBackup(state.backupPath, appPath, state.originalAssetsSHA256, true);
   console.log("腾讯原版已恢复并重新启动。");
+  resetPermissions();
 }
 
 function status(args) {
