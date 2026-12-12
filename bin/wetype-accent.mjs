@@ -144,6 +144,462 @@ export function patchData(data, palette) {
   return output;
 }
 
+const CPU_TYPE_X86_64 = 0x01000007;
+const CPU_TYPE_ARM64 = 0x0100000c;
+
+function machOSlices(data) {
+  if (data.length < 8) return [];
+  const fatMagic = data.readUInt32BE(0);
+  if (fatMagic === 0xcafebabe || fatMagic === 0xcafebabf) {
+    const is64 = fatMagic === 0xcafebabf;
+    const count = data.readUInt32BE(4);
+    const entrySize = is64 ? 32 : 20;
+    const slices = [];
+    for (let index = 0; index < count; index += 1) {
+      const entry = 8 + index * entrySize;
+      if (entry + entrySize > data.length) return [];
+      const cpuType = data.readUInt32BE(entry);
+      const offset = is64 ? Number(data.readBigUInt64BE(entry + 8)) : data.readUInt32BE(entry + 8);
+      const size = is64 ? Number(data.readBigUInt64BE(entry + 16)) : data.readUInt32BE(entry + 12);
+      if (offset + size > data.length) return [];
+      slices.push({ cpuType, offset, size });
+    }
+    return slices;
+  }
+  if (data.readUInt32LE(0) === 0xfeedfacf) {
+    return [{ cpuType: data.readUInt32LE(4), offset: 0, size: data.length }];
+  }
+  return [];
+}
+
+function cString(buffer, offset, length) {
+  const raw = buffer.subarray(offset, offset + length);
+  const end = raw.indexOf(0);
+  return raw.subarray(0, end === -1 ? raw.length : end).toString("latin1");
+}
+
+// 读取 64 位 Mach-O 的段和节，并提供虚拟地址与文件偏移的换算。
+function machOLayout(data, slice) {
+  if (slice.size < 32 || data.readUInt32LE(slice.offset) !== 0xfeedfacf) return null;
+  const commandCount = data.readUInt32LE(slice.offset + 16);
+  const segments = [];
+  let cursor = slice.offset + 32;
+  for (let index = 0; index < commandCount; index += 1) {
+    if (cursor + 8 > slice.offset + slice.size) return null;
+    const command = data.readUInt32LE(cursor);
+    const commandSize = data.readUInt32LE(cursor + 4);
+    if (commandSize < 8) return null;
+    if (command === 0x19) {
+      const segment = {
+        name: cString(data, cursor + 8, 16),
+        vmaddr: Number(data.readBigUInt64LE(cursor + 24)),
+        fileoff: Number(data.readBigUInt64LE(cursor + 40)),
+        filesize: Number(data.readBigUInt64LE(cursor + 48)),
+        sections: [],
+      };
+      const sectionCount = data.readUInt32LE(cursor + 64);
+      for (let section = 0; section < sectionCount; section += 1) {
+        const at = cursor + 72 + section * 80;
+        segment.sections.push({
+          name: cString(data, at, 16),
+          addr: Number(data.readBigUInt64LE(at + 32)),
+          size: Number(data.readBigUInt64LE(at + 40)),
+        });
+      }
+      segments.push(segment);
+    }
+    cursor += commandSize;
+  }
+  const text = segments.find((segment) => segment.name === "__TEXT");
+  const code = text?.sections.find((section) => section.name === "__text");
+  if (!text || !code) return null;
+  const toFile = (address, length = 1) => {
+    for (const segment of segments) {
+      if (address >= segment.vmaddr && address + length <= segment.vmaddr + segment.filesize) {
+        const offset = slice.offset + segment.fileoff + (address - segment.vmaddr);
+        return offset + length <= slice.offset + slice.size ? offset : -1;
+      }
+    }
+    return -1;
+  };
+  const toAddress = (offset) => text.vmaddr + (offset - slice.offset - text.fileoff);
+  return { text, code, toFile, toAddress };
+}
+
+// __TEXT 段最后一个节之后、段结尾之前的全零填充，用来存放新增的颜色常量。
+function textPadding(data, layout, length) {
+  const sectionsEnd = Math.max(...layout.text.sections.map((section) => section.addr + section.size));
+  const start = Math.ceil(sectionsEnd / 4) * 4;
+  const end = layout.text.vmaddr + layout.text.filesize;
+  if (end - start < length) return null;
+  const offset = layout.toFile(start, length);
+  if (offset === -1 || data.subarray(offset, offset + length).some((byte) => byte !== 0)) return null;
+  return { address: start, offset };
+}
+
+function component(value) {
+  return value / 255;
+}
+
+function sameColor(values, rgb) {
+  return values.length === 3 && values.every((value, index) => value === component(rgb[index]));
+}
+
+function floatBytes(colors) {
+  const buffer = Buffer.alloc(colors.length * 12);
+  colors.forEach((color, index) => {
+    buffer.writeFloatLE(component(color.red), index * 12);
+    buffer.writeFloatLE(component(color.green), index * 12 + 4);
+    buffer.writeFloatLE(component(color.blue), index * 12 + 8);
+  });
+  return buffer;
+}
+
+function word(value) {
+  const buffer = Buffer.alloc(4);
+  buffer.writeUInt32LE(value >>> 0);
+  return buffer;
+}
+
+function int32(value) {
+  const buffer = Buffer.alloc(4);
+  buffer.writeInt32LE(value);
+  return buffer;
+}
+
+// ---- 代码里的 NSColor(hexString: "#RRGGBB") ----
+// 7 个字符的 Swift 小字符串会直接编码进指令的立即数，等长替换即可改色。
+
+function smallStringChunks(value) {
+  const bits = Buffer.from(`${value}\0`, "ascii").readBigUInt64LE(0);
+  return [0, 1, 2, 3].map((index) => Number((bits >> BigInt(index * 16)) & 0xffffn));
+}
+
+// mov xD, #c0; movk xD, #c1, lsl #16; movk xD, #c2, lsl #32; movk xD, #c3, lsl #48
+function locateHexArm64(data, slice, layout, source, target) {
+  const chunks = smallStringChunks(source);
+  const first = (0xd2800000 | (chunks[0] << 5)) >>> 0;
+  const start = layout.toFile(layout.code.addr, layout.code.size);
+  if (start === -1) return null;
+  const matches = [];
+  for (let offset = start; offset <= start + layout.code.size - 16; offset += 4) {
+    const instruction = data.readUInt32LE(offset);
+    if ((instruction & 0xffffffe0) >>> 0 !== first) continue;
+    const register = instruction & 31;
+    let same = true;
+    for (let shift = 1; shift < 4 && same; shift += 1) {
+      same =
+        data.readUInt32LE(offset + shift * 4) ===
+        (0xf2800000 | (shift << 21) | (chunks[shift] << 5) | register) >>> 0;
+    }
+    if (same) matches.push(offset);
+  }
+  if (matches.length !== 1) return null;
+  const replacement = smallStringChunks(target);
+  return [0, 1, 2, 3].map((shift) => {
+    const at = matches[0] + shift * 4;
+    const instruction = data.readUInt32LE(at);
+    return { offset: at, bytes: word((instruction & ~(0xffff << 5)) | (replacement[shift] << 5)) };
+  });
+}
+
+// movabs r64, imm64（REX.W + B8..BF）
+function locateHexX86(data, slice, layout, source, target) {
+  const pattern = Buffer.from(`${source}\0`, "ascii");
+  const start = layout.toFile(layout.code.addr, layout.code.size);
+  if (start === -1) return null;
+  const end = start + layout.code.size;
+  const matches = [];
+  let offset = data.indexOf(pattern, start + 2);
+  while (offset !== -1 && offset + pattern.length <= end) {
+    const rex = data[offset - 2];
+    const opcode = data[offset - 1];
+    if ((rex === 0x48 || rex === 0x49) && opcode >= 0xb8 && opcode <= 0xbf) matches.push(offset);
+    offset = data.indexOf(pattern, offset + 1);
+  }
+  if (matches.length !== 1) return null;
+  return [{ offset: matches[0], bytes: Buffer.from(target, "ascii") }];
+}
+
+// ---- 语音输入悬浮胶囊的渐变 ----
+// VoiceRippleView.gradientTopColor / gradientBottomColor 由两个小函数从共享常量池读取
+// 通道值，再跳转到同一个调用 colorWithSRGBRed:green:blue:alpha: 的函数。常量池被很多
+// 界面共用不能改，所以改为由两个小函数提供单精度通道值（arm64 存进 __TEXT 段末尾的
+// 填充区，x86_64 直接写进指令），并把共享函数里的双精度搬运改成单精度转双精度。
+const GRADIENT_TOP = [0, 212, 142];
+const GRADIENT_BOTTOM = [35, 200, 145];
+
+const ARM64_NOP = 0xd503201f;
+const ARM64_MOVI_D0_ZERO = 0x2f00e400;
+// stp d11, d10, [sp, #-0x40]!; stp d9, d8; stp x20, x19; stp x29, x30; add x29, sp, #0x30;
+// mov x19, x1; fmov d8, d2; fmov d9, d1; fmov d10, d0
+const ARM64_GRADIENT_BODY = [
+  0x6dbc2beb, 0x6d0123e9, 0xa9024ff4, 0xa9037bfd, 0x9100c3fd, 0xaa0103f3, 0x1e604048, 0x1e604029,
+  0x1e60400a,
+];
+
+function signExtend(value, bits) {
+  return value & (1 << (bits - 1)) ? value - 2 ** bits : value;
+}
+
+function arm64Page(address) {
+  return address - (address % 4096);
+}
+
+function isArm64Adrp(instruction, register) {
+  return (instruction & 0x9f00001f) >>> 0 === (0x90000000 | register) >>> 0;
+}
+
+function arm64AdrpTarget(instruction, pc) {
+  const immediate = (((instruction >>> 5) & 0x7ffff) << 2) | ((instruction >>> 29) & 3);
+  return arm64Page(pc) + signExtend(immediate, 21) * 4096;
+}
+
+function encodeArm64Adrp(pc, target, register) {
+  let delta = (arm64Page(target) - arm64Page(pc)) / 4096;
+  if (delta < -(2 ** 20) || delta >= 2 ** 20) return null;
+  if (delta < 0) delta += 2 ** 21;
+  return (0x90000000 | ((delta & 3) << 29) | ((delta >>> 2) << 5) | register) >>> 0;
+}
+
+function arm64BranchTarget(instruction, pc) {
+  return pc + signExtend(instruction & 0x3ffffff, 26) * 4;
+}
+
+function isArm64Branch(instruction) {
+  return (instruction & 0xfc000000) >>> 0 === 0x14000000;
+}
+
+// adrp x8, page; ldr dT, [x8, #off]
+function arm64LoadedDouble(data, layout, offset, register) {
+  const adrp = data.readUInt32LE(offset);
+  const load = data.readUInt32LE(offset + 4);
+  if (!isArm64Adrp(adrp, 8)) return null;
+  if ((load & 0xffc003ff) >>> 0 !== (0xfd400000 | (8 << 5) | register) >>> 0) return null;
+  const address = arm64AdrpTarget(adrp, layout.toAddress(offset)) + ((load >>> 10) & 0xfff) * 8;
+  const at = layout.toFile(address, 8);
+  return at === -1 ? null : data.readDoubleLE(at);
+}
+
+function isArm64StubPrologue(data, offset) {
+  return (
+    isArm64Adrp(data.readUInt32LE(offset), 1) &&
+    (data.readUInt32LE(offset + 4) & 0xffc003ff) >>> 0 === 0x91000021
+  );
+}
+
+function locateGradientArm64(data, slice, layout, palette) {
+  const start = layout.toFile(layout.code.addr, layout.code.size);
+  if (start === -1) return null;
+  const end = start + layout.code.size;
+  const candidates = [];
+  for (let offset = start + 24; offset + 4 * 11 <= end; offset += 4) {
+    if (data.readUInt32LE(offset) !== ARM64_MOVI_D0_ZERO) continue;
+    const top = offset - 24;
+    const bottom = top + 32;
+    if (!isArm64StubPrologue(data, top) || !isArm64StubPrologue(data, bottom)) continue;
+    const topValues = [0, arm64LoadedDouble(data, layout, top + 8, 1), arm64LoadedDouble(data, layout, top + 16, 2)];
+    const bottomValues = [0, 1, 2].map((register) =>
+      arm64LoadedDouble(data, layout, bottom + 8 + register * 8, register),
+    );
+    if (!sameColor(topValues, GRADIENT_TOP) || !sameColor(bottomValues, GRADIENT_BOTTOM)) continue;
+    const topBranch = data.readUInt32LE(top + 28);
+    const bottomBranch = data.readUInt32LE(bottom + 32);
+    if (!isArm64Branch(topBranch) || !isArm64Branch(bottomBranch)) continue;
+    const body = arm64BranchTarget(topBranch, layout.toAddress(top + 28));
+    if (arm64BranchTarget(bottomBranch, layout.toAddress(bottom + 32)) !== body) continue;
+    candidates.push({ top, bottom, body });
+  }
+  if (candidates.length !== 1) return null;
+  const { top, bottom, body } = candidates[0];
+  const bodyOffset = layout.toFile(body, ARM64_GRADIENT_BODY.length * 4);
+  if (bodyOffset === -1) return null;
+  if (!ARM64_GRADIENT_BODY.every((value, index) => data.readUInt32LE(bodyOffset + index * 4) === value)) {
+    return null;
+  }
+
+  // 共享函数只能被这两个小函数使用，否则改动会波及其它颜色。
+  const callers = [];
+  for (let offset = start; offset < end; offset += 4) {
+    const instruction = data.readUInt32LE(offset);
+    if ((instruction & 0x7c000000) >>> 0 !== 0x14000000) continue;
+    if (arm64BranchTarget(instruction, layout.toAddress(offset)) === body) callers.push(offset);
+  }
+  if (callers.length !== 2 || !callers.includes(top + 28) || !callers.includes(bottom + 32)) return null;
+
+  const padding = textPadding(data, layout, 24);
+  if (!padding || arm64Page(padding.address) !== arm64Page(padding.address + 20)) return null;
+  const pageOffset = padding.address % 4096;
+  const loadSingle = (target, offset) => (0xbd400000 | ((offset / 4) << 10) | (8 << 5) | target) >>> 0;
+  const topAdrp = encodeArm64Adrp(layout.toAddress(top + 8), padding.address, 8);
+  const bottomAdrp = encodeArm64Adrp(layout.toAddress(bottom + 8), padding.address, 8);
+  if (topAdrp === null || bottomAdrp === null) return null;
+  const words = (offset, values) => ({ offset, bytes: Buffer.concat(values.map(word)) });
+  return [
+    { offset: padding.offset, bytes: floatBytes([palette.light, palette.secondary]) },
+    words(top + 8, [
+      topAdrp,
+      loadSingle(0, pageOffset),
+      loadSingle(1, pageOffset + 4),
+      loadSingle(2, pageOffset + 8),
+      ARM64_NOP,
+    ]),
+    words(bottom + 8, [
+      bottomAdrp,
+      loadSingle(0, pageOffset + 12),
+      loadSingle(1, pageOffset + 16),
+      loadSingle(2, pageOffset + 20),
+      ARM64_NOP,
+      ARM64_NOP,
+    ]),
+    // fmov dN, dM → fcvt dN, sM
+    words(bodyOffset + 24, [0x1e22c048, 0x1e22c029, 0x1e22c00a]),
+  ];
+}
+
+const X86_TOP_TAIL = Buffer.from([0x0f, 0x57, 0xc0, 0x5d, 0xe9]); // xorps xmm0; pop rbp; jmp
+const X86_STUB_HEAD = Buffer.from([0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x35]); // push; mov; lea rsi
+const X86_BODY_HEAD = Buffer.from(
+  "554889e5534883ec184889f3f20f1155e0f20f114de8f20f1145f0",
+  "hex",
+);
+const X86_BODY_LOADS = Buffer.from("f20f1045f0f20f104de8f20f1055e0", "hex");
+const X86_PADDING_BYTES = new Set([0x00, 0x0f, 0x1f, 0x2e, 0x40, 0x44, 0x66, 0x80, 0x84, 0x90, 0xcc]);
+
+// movsd xmmN, [rip + disp32]
+function x86LoadedDouble(data, layout, offset, register) {
+  const opcode = Buffer.from([0xf2, 0x0f, 0x10, 0x05 | (register << 3)]);
+  if (!data.subarray(offset, offset + 4).equals(opcode)) return null;
+  const address = layout.toAddress(offset) + 8 + data.readInt32LE(offset + 4);
+  const at = layout.toFile(address, 8);
+  return at === -1 ? null : data.readDoubleLE(at);
+}
+
+function locateGradientX86(data, slice, layout, palette) {
+  const start = layout.toFile(layout.code.addr, layout.code.size);
+  if (start === -1) return null;
+  const end = start + layout.code.size;
+  const candidates = [];
+  let tail = data.indexOf(X86_TOP_TAIL, start + 27);
+  while (tail !== -1 && tail + 9 <= end) {
+    const top = tail - 27;
+    const topAddress = layout.toAddress(top);
+    const bottom = top + (Math.ceil((topAddress + 36) / 16) * 16 - topAddress);
+    if (
+      data.subarray(top, top + 7).equals(X86_STUB_HEAD) &&
+      data.subarray(bottom, bottom + 7).equals(X86_STUB_HEAD) &&
+      data.subarray(top + 36, bottom).every((byte) => X86_PADDING_BYTES.has(byte)) &&
+      data[bottom + 35] === 0x5d &&
+      data[bottom + 36] === 0xe9
+    ) {
+      const topValues = [0, x86LoadedDouble(data, layout, top + 11, 1), x86LoadedDouble(data, layout, top + 19, 2)];
+      const bottomValues = [0, 1, 2].map((register) =>
+        x86LoadedDouble(data, layout, bottom + 11 + register * 8, register),
+      );
+      const body = topAddress + 36 + data.readInt32LE(top + 32);
+      const bottomBody = layout.toAddress(bottom) + 41 + data.readInt32LE(bottom + 37);
+      if (sameColor(topValues, GRADIENT_TOP) && sameColor(bottomValues, GRADIENT_BOTTOM) && body === bottomBody) {
+        candidates.push({ top, bottom, body });
+      }
+    }
+    tail = data.indexOf(X86_TOP_TAIL, tail + 1);
+  }
+  if (candidates.length !== 1) return null;
+  const { top, bottom, body } = candidates[0];
+  const bodyOffset = layout.toFile(body, 0x60);
+  if (bodyOffset === -1 || !data.subarray(bodyOffset, bodyOffset + X86_BODY_HEAD.length).equals(X86_BODY_HEAD)) {
+    return null;
+  }
+  const region = data.subarray(bodyOffset, bodyOffset + 0x60);
+  const loads = region.indexOf(X86_BODY_LOADS);
+  if (loads === -1 || region.indexOf(X86_BODY_LOADS, loads + 1) !== -1) return null;
+
+  const callers = [];
+  for (let offset = start; offset + 5 <= end; offset += 1) {
+    const opcode = data[offset];
+    if (opcode !== 0xe8 && opcode !== 0xe9) continue;
+    if (layout.toAddress(offset) + 5 + data.readInt32LE(offset + 1) === body) callers.push(offset);
+  }
+  if (callers.length !== 2 || !callers.includes(top + 31) || !callers.includes(bottom + 36)) return null;
+
+  const topAddress = layout.toAddress(top);
+  const bottomAddress = layout.toAddress(bottom);
+  // 两个小函数后面都是对齐填充，重排后 44 字节，不越过下一个函数。
+  const fits = (stub, available) =>
+    available >= 44 && data.subarray(stub + 36, stub + 44).every((byte) => X86_PADDING_BYTES.has(byte));
+  if (!fits(top, bottom - top) || !data.subarray(bottom + 41, bottom + 44).every((byte) => X86_PADDING_BYTES.has(byte))) {
+    return null;
+  }
+  // mov eax, imm32; movd xmmN, eax：把单精度通道值直接写进指令，不依赖额外空间。
+  const loadSingle = (register, value) => {
+    const bits = Buffer.alloc(4);
+    bits.writeFloatLE(component(value));
+    return Buffer.concat([Buffer.from([0xb8]), bits, Buffer.from([0x66, 0x0f, 0x6e, 0xc0 | (register << 3)])]);
+  };
+  const stub = (offset, address, color) =>
+    Buffer.concat([
+      data.subarray(offset, offset + 11), // push rbp; mov rbp, rsp; lea rsi, [rip + disp]（位置不变）
+      loadSingle(0, color.red),
+      loadSingle(1, color.green),
+      loadSingle(2, color.blue),
+      Buffer.from([0x5d, 0xe9]),
+      int32(body - (address + 44)),
+    ]);
+  return [
+    { offset: top, bytes: stub(top, topAddress, palette.light) },
+    { offset: bottom, bytes: stub(bottom, bottomAddress, palette.secondary) },
+    // movsd xmmN, [rbp - x] → cvtss2sd xmmN, [rbp - x]
+    ...[0, 5, 10].map((delta) => ({
+      offset: bodyOffset + loads + delta,
+      bytes: Buffer.from([0xf3, 0x0f, 0x5a]),
+    })),
+  ];
+}
+
+// 每条记录在每个架构里都必须精确匹配才会修改；任何一处对不上就整条跳过，不影响其余补丁。
+export function codeColorRecords(palette) {
+  const hex = (name, source, target) => ({
+    name,
+    locate: {
+      [CPU_TYPE_ARM64]: (data, slice, layout) => locateHexArm64(data, slice, layout, source, target),
+      [CPU_TYPE_X86_64]: (data, slice, layout) => locateHexX86(data, slice, layout, source, target),
+    },
+  });
+  return [
+    hex("更多菜单选中背景", "#00B176", colorHex(palette.light)),
+    hex("语音输入音量条", "#23C891", colorHex(palette.secondary)),
+    {
+      name: "语音输入悬浮胶囊",
+      locate: {
+        [CPU_TYPE_ARM64]: (data, slice, layout) => locateGradientArm64(data, slice, layout, palette),
+        [CPU_TYPE_X86_64]: (data, slice, layout) => locateGradientX86(data, slice, layout, palette),
+      },
+    },
+  ];
+}
+
+export function patchExecutable(data, palette) {
+  const output = Buffer.from(data);
+  const applied = [];
+  const skipped = [];
+  const slices = machOSlices(output)
+    .filter((slice) => slice.cpuType === CPU_TYPE_ARM64 || slice.cpuType === CPU_TYPE_X86_64)
+    .map((slice) => ({ slice, layout: machOLayout(output, slice) }));
+  const usable = slices.length > 0 && slices.every(({ layout }) => layout);
+  for (const record of codeColorRecords(palette)) {
+    const writes = usable
+      ? slices.map(({ slice, layout }) => record.locate[slice.cpuType](output, slice, layout))
+      : [null];
+    if (writes.some((entry) => !entry)) {
+      skipped.push(record.name);
+      continue;
+    }
+    for (const { offset, bytes } of writes.flat()) bytes.copy(output, offset);
+    applied.push(record.name);
+  }
+  return { data: output, applied, skipped };
+}
+
 function sha256(data) {
   return createHash("sha256").update(data).digest("hex");
 }
@@ -189,6 +645,10 @@ function validateVersion(metadata) {
 
 function assetsPath(appPath) {
   return path.join(appPath, "Contents/Resources/Assets.car");
+}
+
+function executablePath(appPath) {
+  return path.join(appPath, "Contents/MacOS/WeType");
 }
 
 function loadState() {
@@ -528,6 +988,12 @@ function applyPatch(args, palette) {
     fs.rmSync(temporaryCatalog, { force: true });
   }
 
+  const originalExecutablePath = executablePath(backup);
+  const executable = patchExecutable(
+    fs.existsSync(originalExecutablePath) ? fs.readFileSync(originalExecutablePath) : Buffer.alloc(0),
+    palette,
+  );
+
   const state = {
     appPath,
     version: metadata.version,
@@ -545,6 +1011,10 @@ function applyPatch(args, palette) {
   try {
     const liveAssetPath = assetsPath(appPath);
     writeAtomic(liveAssetPath, patched, fs.statSync(liveAssetPath));
+    if (executable.applied.length > 0) {
+      const liveExecutablePath = executablePath(appPath);
+      writeAtomic(liveExecutablePath, executable.data, fs.statSync(liveExecutablePath));
+    }
     run("/usr/bin/codesign", [
       "--force",
       "--deep",
@@ -564,6 +1034,10 @@ function applyPatch(args, palette) {
     throw error;
   }
   console.log("补丁已应用，微信输入法已重新启动。");
+  if (executable.applied.length > 0) console.log(`已同步代码内置颜色：${executable.applied.join("、")}。`);
+  if (executable.skipped.length > 0) {
+    console.log(`当前版本未识别到以下代码内置颜色，已跳过（不影响候选窗）：${executable.skipped.join("、")}。`);
+  }
   resetPermissions();
 }
 
